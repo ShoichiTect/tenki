@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -99,20 +98,13 @@ func searchPlaces(ctx context.Context, name string) ([]geocodeResult, error) {
 		"format":   {"json"},
 	}.Encode()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", userAgent)
-
-	resp, err := httpClient.Do(req)
+	res, err := getWithRetry(ctx, u)
 	if err != nil {
 		return nil, fmt.Errorf("地点の検索に失敗: %w", err)
 	}
-	defer resp.Body.Close()
 
 	var out geocodeResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := json.Unmarshal(res.body, &out); err != nil {
 		return nil, fmt.Errorf("地点検索の応答を解析できません: %w", err)
 	}
 	if out.Error {

@@ -19,7 +19,17 @@ const (
 	userAgent        = "tenki/" + version + " (+https://open-meteo.com)"
 )
 
-var httpClient = &http.Client{Timeout: 20 * time.Second}
+const (
+	// 1回の試行に許す時間。TLS ハンドシェイクの応答が返ってこない回線があり、
+	// 長く1回で待つより切り上げてやり直したほうが早く結果が出る。
+	attemptTimeout = 8 * time.Second
+	maxAttempts    = 3
+)
+
+var httpClient = &http.Client{Timeout: attemptTimeout + 2*time.Second}
+
+// retryBackoff は再試行前の待ち時間。テストでは 0 にする。
+var retryBackoff = 400 * time.Millisecond
 
 // ---- API レスポンス ----
 
@@ -129,9 +139,71 @@ func buildURL(cfg config, loc location) string {
 }
 
 func fetchForecast(ctx context.Context, cfg config, loc location) (*apiResponse, error) {
-	endpoint := buildURL(cfg, loc)
+	res, err := getWithRetry(ctx, buildURL(cfg, loc))
+	if err != nil {
+		return nil, fmt.Errorf("Open-Meteo に接続できません: %w", err)
+	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	var out apiResponse
+	// Open-Meteo は 400 でも JSON 本文に reason を返すので、先にデコードする。
+	if err := json.Unmarshal(res.body, &out); err != nil {
+		if res.status != http.StatusOK {
+			return nil, fmt.Errorf("HTTP %d (%s)", res.status, strings.TrimSpace(truncate(string(res.body), 200)))
+		}
+		return nil, fmt.Errorf("応答を解析できません: %w", err)
+	}
+	if out.Error {
+		return nil, fmt.Errorf("Open-Meteo: %s", out.Reason)
+	}
+	if res.status != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d", res.status)
+	}
+	return &out, nil
+}
+
+// ---- 通信 ----
+
+type apiResult struct {
+	status int
+	body   []byte
+}
+
+// getWithRetry は GET を投げ、一時的な失敗（接続・TLS ハンドシェイクの取りこぼし、
+// 5xx、429）だけを再試行する。回線によっては Open-Meteo への TLS ハンドシェイクが
+// 無応答のまま固まることがあり、1回の失敗で諦めると天気が出ないため。
+func getWithRetry(ctx context.Context, endpoint string) (*apiResult, error) {
+	delay := retryBackoff
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		res, err := getOnce(ctx, endpoint)
+		if err == nil {
+			// 最後の試行なら、本文に reason が入っていることがあるのでそのまま返す。
+			if !retryableStatus(res.status) || attempt == maxAttempts {
+				return res, nil
+			}
+			lastErr = fmt.Errorf("HTTP %d", res.status)
+		} else {
+			if ctx.Err() != nil {
+				return nil, ctx.Err() // 利用者の中断 (Ctrl-C) はそのまま返す
+			}
+			lastErr = err
+		}
+
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(delay):
+		}
+		delay *= 3
+	}
+	return nil, lastErr
+}
+
+func getOnce(ctx context.Context, endpoint string) (*apiResult, error) {
+	attemptCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -140,30 +212,19 @@ func fetchForecast(ctx context.Context, cfg config, loc location) (*apiResponse,
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("Open-Meteo に接続できません: %w", err)
+		return nil, err
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {
-		return nil, fmt.Errorf("応答の読み取りに失敗: %w", err)
+		return nil, err
 	}
+	return &apiResult{status: resp.StatusCode, body: body}, nil
+}
 
-	var out apiResponse
-	// Open-Meteo は 400 でも JSON 本文に reason を返すので、先にデコードする。
-	if err := json.Unmarshal(body, &out); err != nil {
-		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("HTTP %d (%s)", resp.StatusCode, strings.TrimSpace(truncate(string(body), 200)))
-		}
-		return nil, fmt.Errorf("応答を解析できません: %w", err)
-	}
-	if out.Error {
-		return nil, fmt.Errorf("Open-Meteo: %s", out.Reason)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	return &out, nil
+func retryableStatus(code int) bool {
+	return code == http.StatusTooManyRequests || code >= 500
 }
 
 func truncate(s string, n int) string {
